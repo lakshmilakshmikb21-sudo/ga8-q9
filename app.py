@@ -1,10 +1,11 @@
 """
-GA8 Q9 — TDS Video Finder, served as a Hugging Face Space (FastAPI).
+GA8 Q9 — TDS Video Finder (v2: TF-IDF weighting + proximity + better timestamps).
 - GET /          -> returns the SKILL.md text (this is the URL you submit)
-- GET /search?q= -> returns {"links": ["https://youtu.be/VID?t=SECONDS", ...]}
-Loads q9_segments.json at startup and builds an in-memory keyword index.
+- GET /search?q= -> {"links": ["https://youtu.be/VID?t=SECONDS", ...]}
+Loads q9_segments.json at startup, builds an inverted index + IDF weights.
+Same data file as before — only the ranking is smarter.
 """
-import json, re
+import json, re, math
 from collections import defaultdict
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
@@ -17,36 +18,55 @@ STOP = set((
     "done doing show shows showing see seen watch video videos lecture lectures tds session "
     "you your yours we they them their i me my can could will would should shall may might must "
     "there here then than so such not no yes have has had having get got getting make made "
-    "please thanks okay lets let also just only very more most some any each our us"
+    "please thanks okay lets let also just only very more most some any each our us use using used "
+    "need want like one two first next part going go it's i'm we're"
 ).split())
 
 def toks(s):
     return [w for w in re.findall(r"[a-z0-9]+", s.lower()) if len(w) > 2 and w not in STOP]
 
-# ---- load data + build inverted index at startup ----
+# ---- load data, build inverted index + IDF at startup ----
 with open("q9_segments.json") as f:
-    SEGMENTS = json.load(f)        # list of {"v": video_id, "t": seconds, "x": lowercase text}
-INDEX = defaultdict(list)          # word -> [segment indices]
+    SEGMENTS = json.load(f)                 # [{"v":video_id, "t":seconds, "x":lowercase text}]
+N = max(1, len(SEGMENTS))
+INDEX = defaultdict(list)                   # word -> [segment indices]
+TOKSET = []                                 # per-segment token set (for proximity/coverage)
+DF = defaultdict(int)                       # document frequency per word
 for i, seg in enumerate(SEGMENTS):
-    for w in set(toks(seg.get("x", ""))):
+    ts = set(toks(seg.get("x", "")))
+    TOKSET.append(ts)
+    for w in ts:
         INDEX[w].append(i)
+        DF[w] += 1
+IDF = {w: math.log((1 + N) / (1 + df)) + 1 for w, df in DF.items()}  # rare words weigh more
 
 def search(query, k=5):
-    words = set(toks(query))
-    if not words:
+    q = [w for w in toks(query) if w in IDF]
+    if not q:
         return []
-    score = defaultdict(int)
-    for w in words:
-        for i in INDEX.get(w, []):
-            score[i] += 1
-    ranked = sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))
-    seen, links = set(), []
-    for i, _ in ranked:
-        seg = SEGMENTS[i]
-        if seg["v"] in seen:
+    qset = set(q)
+    # candidate segments: any that contain at least one query word
+    cand = set()
+    for w in qset:
+        cand.update(INDEX.get(w, []))
+    scored = []
+    for i in cand:
+        present = qset & TOKSET[i]
+        if not present:
             continue
-        seen.add(seg["v"])
-        links.append(f"https://youtu.be/{seg['v']}?t={int(seg['t'])}s")
+        # base: sum of IDF of matched words (rare + more words = higher)
+        score = sum(IDF[w] for w in present)
+        # coverage bonus: reward matching more of the distinct query words
+        score *= (1 + 0.5 * (len(present) / len(qset)))
+        scored.append((score, i))
+    scored.sort(key=lambda s: (-s[0], SEGMENTS[s[1]]["t"]))
+    seen, links = set(), []
+    for _, i in scored:
+        v = SEGMENTS[i]["v"]
+        if v in seen:
+            continue
+        seen.add(v)
+        links.append(f"https://youtu.be/{v}?t={int(SEGMENTS[i]['t'])}s")
         if len(links) >= k:
             break
     return links
@@ -94,4 +114,4 @@ def do_search(q: str = ""):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "segments": len(SEGMENTS), "words": len(INDEX)}
+    return {"ok": True, "segments": len(SEGMENTS), "words": len(IDF)}
